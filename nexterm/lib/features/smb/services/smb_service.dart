@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:smb_connect/smb_connect.dart';
 
 import '../../sftp/services/remote_file_service.dart';
+import '../../sftp/services/upload_resume.dart';
 export '../../sftp/services/remote_file_service.dart';
 
 /// Service wrapping [SmbConnect] to provide high-level SMB/CIFS file
@@ -209,23 +210,54 @@ class SmbService implements RemoteFileService {
     return _withReconnect(() async {
       final localFile = File(localPath);
       final totalBytes = await localFile.length();
+      final partPath = await uploadPartPath(localFile, remotePath);
 
-      await _client!.createFile(remotePath);
-      final smbFile = await _client!.file(remotePath);
-      final sink = await _client!.openWrite(smbFile);
-      var transferred = 0;
-
-      try {
-        await for (final chunk in localFile.openRead()) {
-          final bytes = chunk is Uint8List ? chunk : Uint8List.fromList(chunk);
-          sink.add(bytes);
-          transferred += bytes.length;
-          onProgress?.call(transferred, totalBytes);
-        }
-        await sink.flush();
-      } finally {
-        await sink.close();
+      var partFile = await _client!.file(partPath);
+      if (partFile.isDirectory()) {
+        throw FileSystemException('Invalid upload part', partPath);
       }
+      var offset = partFile.isExists ? partFile.size : 0;
+      if (offset > totalBytes) {
+        await _client!.delete(partFile);
+        partFile = await _client!.file(partPath);
+        offset = 0;
+      }
+      onProgress?.call(offset, totalBytes);
+
+      if (offset < totalBytes || totalBytes == 0) {
+        final sink = await _client!.openWrite(partFile, append: offset > 0);
+        try {
+          await for (final chunk in localFile.openRead(offset)) {
+            final bytes = chunk is Uint8List ? chunk : Uint8List.fromList(chunk);
+            sink.add(bytes);
+            await sink.flush();
+            offset += bytes.length;
+            onProgress?.call(offset, totalBytes);
+          }
+          await sink.flush();
+        } finally {
+          await sink.close();
+        }
+      }
+      final srcFile = await _client!.file(partPath);
+      if (!srcFile.isExists || srcFile.size != totalBytes) {
+        throw FileSystemException('Incomplete upload', partPath);
+      }
+      final target = await _client!.file(remotePath);
+      if (target.isDirectory()) {
+        throw FileSystemException('Target is a directory', remotePath);
+      }
+      // smb_connect implements replace by deleting the destination first.
+      final backup = target.isExists
+          ? await _client!.rename(target, '$partPath.bak')
+          : null;
+      try {
+        await _client!.rename(srcFile, remotePath);
+      } catch (_) {
+        if (backup != null) await _client!.rename(backup, remotePath);
+        rethrow;
+      }
+      if (backup != null) await _client!.delete(backup);
     });
   }
 

@@ -9,6 +9,9 @@ import 'package:nexterm/core/theme/app_theme.dart';
 import 'package:nexterm/core/theme/theme_palette.dart';
 import 'package:nexterm/core/theme/theme_provider.dart';
 import 'package:nexterm/features/sftp/services/sftp_service.dart';
+import 'package:nexterm/features/sftp/providers/transfer_provider.dart';
+import 'package:nexterm/features/sftp/ui/widgets/transfer_queue_bar.dart';
+import 'package:uuid/uuid.dart';
 import 'package:nexterm/domain/entities/host_entity.dart';
 import 'package:nexterm/features/hosts/providers/hosts_provider.dart';
 import 'package:nexterm/features/terminal/providers/terminal_provider.dart';
@@ -169,7 +172,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen> {
     final activeTab = tabManager.activeTab;
     if (activeTab?.sessionId == null) return;
 
-    final l = AppLocalizations.of(context)!;
     final sshService = ref.read(sshServiceProvider);
     final client = sshService.getClient(activeTab!.sessionId!);
     if (client == null) return;
@@ -181,35 +183,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen> {
     final localPath = file.path;
     if (localPath == null) return;
 
-    final sftp = SftpService();
-    try {
-      await sftp.connect(client);
-      final homePath = await sftp.homePath();
-      final remotePath = '$homePath/${file.name}';
-
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(l.terminal_uploading(file.name)),
-          duration: const Duration(minutes: 5),
-        ),
-      );
-
-      await sftp.uploadFile(localPath, remotePath);
-      sftp.disconnect();
-
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).hideCurrentSnackBar();
-
-      _showUploadCompleteDialog(remotePath);
-    } catch (e) {
-      sftp.disconnect();
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).hideCurrentSnackBar();
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(l.terminal_uploadFailed(e.toString()))),
-      );
-    }
+    await _enqueueTerminalUpload(
+      sessionId: activeTab.sessionId!,
+      localPath: localPath,
+      fileName: file.name,
+      onUploaded: (remotePath) {
+        if (mounted) _showUploadCompleteDialog(remotePath);
+      },
+    );
   }
 
   void _showUploadCompleteDialog(String remotePath) {
@@ -299,40 +280,81 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen> {
 
   Future<void> _uploadToHost(String localPath, String fileName, TerminalTab activeTab) async {
     if (activeTab.sessionId == null) return;
+    await _enqueueTerminalUpload(
+      sessionId: activeTab.sessionId!,
+      localPath: localPath,
+      fileName: fileName,
+      onUploaded: (remotePath) =>
+          _composerKey.currentState?.insertFilePath(remotePath),
+    );
+  }
+
+  Future<void> _enqueueTerminalUpload({
+    required String sessionId,
+    required String localPath,
+    required String fileName,
+    required void Function(String remotePath) onUploaded,
+  }) async {
     final l = AppLocalizations.of(context)!;
-    final sshService = ref.read(sshServiceProvider);
-    final client = sshService.getClient(activeTab.sessionId!);
-    if (client == null) return;
+    final queue = ref.read(transferQueueProvider.notifier);
 
-    final sftp = SftpService();
+    final probe = SftpService();
+    final String homePath;
     try {
-      await sftp.connect(client);
-      final homePath = await sftp.homePath();
-      final remotePath = '$homePath/$fileName';
-
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(l.terminal_uploading(fileName)),
-          duration: const Duration(minutes: 5),
-        ),
-      );
-
-      await sftp.uploadFile(localPath, remotePath);
-      sftp.disconnect();
-
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).hideCurrentSnackBar();
-
-      _composerKey.currentState?.insertFilePath(remotePath);
+      final client = ref.read(sshServiceProvider).getClient(sessionId);
+      if (client == null) return;
+      await probe.connect(client);
+      homePath = await probe.homePath();
     } catch (e) {
-      sftp.disconnect();
+      probe.disconnect();
       if (!mounted) return;
-      ScaffoldMessenger.of(context).hideCurrentSnackBar();
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(l.terminal_uploadFailed(e.toString()))),
       );
+      return;
     }
+    probe.disconnect();
+
+    final remotePath = '$homePath/$fileName';
+    final id = const Uuid().v4();
+    final item = TransferItem(
+      id: id,
+      fileName: fileName,
+      localPath: localPath,
+      remotePath: remotePath,
+      direction: TransferDirection.upload,
+    );
+
+    Future<void> run() async {
+      queue.updateStatus(id, TransferStatus.active);
+      final sftp = SftpService();
+      try {
+        final client = ref.read(sshServiceProvider).getClient(sessionId);
+        if (client == null) throw StateError('No active SSH session');
+        await sftp.connect(client);
+        await sftp.uploadFile(
+          localPath,
+          remotePath,
+          onProgress: (transferred, total) =>
+              queue.updateProgress(id, transferred, total),
+        );
+        sftp.disconnect();
+        queue.updateStatus(id, TransferStatus.completed);
+        onUploaded(remotePath);
+      } catch (e) {
+        sftp.disconnect();
+        queue.updateStatus(id, TransferStatus.failed, error: e.toString());
+        debugPrint('Terminal upload error: $e');
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(l.terminal_uploadFailed(e.toString()))),
+        );
+      }
+    }
+
+    item.onRetry = run;
+    queue.addTransfer(item);
+    await run();
   }
 
   Future<void> _showHostPickerDialog() async {
@@ -562,6 +584,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen> {
               ],
             ),
           ),
+
+          if (activeTab?.connectionType == ConnectionType.ssh)
+            const TransferQueueBar(),
 
           if (activeTab != null && activeTab.connectionType == ConnectionType.ssh) ...[
             if (_isFunctionMode)

@@ -14,6 +14,7 @@ class TransferItem {
   int transferredBytes;
   TransferStatus status;
   String? error;
+  Future<void> Function()? onRetry;
 
   TransferItem({
     required this.id,
@@ -38,23 +39,50 @@ class TransferQueueNotifier extends StateNotifier<List<TransferItem>> {
   }
 
   void updateProgress(String id, int transferred, int total) {
-    state = [
-      for (final item in state)
-        if (item.id == id) ...[item..transferredBytes = transferred..totalBytes = total]
-        else item,
-    ];
+    final index = state.indexWhere((t) => t.id == id);
+    if (index < 0) return;
+    final item = state[index];
+    item.totalBytes = total;
+    final step = total > 0 ? total ~/ 100 : 1;
+    final diff = transferred - item.transferredBytes;
+    // Repaint about 100 times per file so large uploads don't flood the UI.
+    if (diff > 0 &&
+        transferred != total &&
+        item.transferredBytes != 0 &&
+        diff < step) {
+      return;
+    }
+    item.transferredBytes = transferred;
+    state = [...state];
   }
 
   void updateStatus(String id, TransferStatus status, {String? error}) {
     state = [
       for (final item in state)
-        if (item.id == id) ...[item..status = status..error = error]
+        if (item.id == id)
+          item
+            ..status = status
+            ..error = error
+            ..onRetry = status == TransferStatus.completed ? null : item.onRetry
         else item,
     ];
   }
 
   void removeCompleted() {
     state = state.where((t) => t.status != TransferStatus.completed).toList();
+  }
+
+  void removeTransfer(String id) {
+    state = state.where((t) => t.id != id).toList();
+  }
+
+  void retry(String id) {
+    for (final item in state) {
+      if (item.id == id && item.status == TransferStatus.failed) {
+        item.onRetry?.call();
+        return;
+      }
+    }
   }
 
   List<TransferItem> get activeTransfers => state

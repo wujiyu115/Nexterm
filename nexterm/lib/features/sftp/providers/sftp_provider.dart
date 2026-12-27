@@ -314,46 +314,53 @@ class SftpNotifier extends StateNotifier<SftpState> {
 
   Future<void> uploadFiles() async {
     final result = await FilePicker.pickFiles(allowMultiple: true);
-    if (result == null || result.files.isEmpty) return;
+    if (!mounted || result == null || result.files.isEmpty) return;
 
+    final items = <TransferItem>[];
     for (final picked in result.files) {
       final localPath = picked.path;
       if (localPath == null) continue;
 
-      final fileName = picked.name;
-      final remotePath = _joinPath(state.currentPath, fileName);
-      final transferId = _uuid.v4();
-
       final item = TransferItem(
-        id: transferId,
-        fileName: fileName,
+        id: _uuid.v4(),
+        fileName: picked.name,
         localPath: localPath,
-        remotePath: remotePath,
+        remotePath: _joinPath(state.currentPath, picked.name),
         direction: TransferDirection.upload,
       );
+      item.onRetry = () async {
+        await _runUpload(item);
+        if (mounted) await refresh();
+      };
       _transferQueue.addTransfer(item);
-      _transferQueue.updateStatus(transferId, TransferStatus.active);
-
-      try {
-        await _service.uploadFile(
-          localPath,
-          remotePath,
-          onProgress: (transferred, total) {
-            _transferQueue.updateProgress(transferId, transferred, total);
-          },
-        );
-        _transferQueue.updateStatus(transferId, TransferStatus.completed);
-      } catch (e) {
-        _transferQueue.updateStatus(
-          transferId,
-          TransferStatus.failed,
-          error: e.toString(),
-        );
-        debugPrint('SftpNotifier.uploadFiles error: $e');
-      }
+      items.add(item);
     }
 
-    await refresh();
+    for (final item in items) {
+      await _runUpload(item);
+    }
+    if (mounted) await refresh();
+  }
+
+  Future<void> _runUpload(TransferItem item) async {
+    _transferQueue.updateStatus(item.id, TransferStatus.active);
+    try {
+      await _service.uploadFile(
+        item.localPath,
+        item.remotePath,
+        onProgress: (transferred, total) {
+          _transferQueue.updateProgress(item.id, transferred, total);
+        },
+      );
+      _transferQueue.updateStatus(item.id, TransferStatus.completed);
+    } catch (e) {
+      _transferQueue.updateStatus(
+        item.id,
+        TransferStatus.failed,
+        error: e.toString(),
+      );
+      debugPrint('SftpNotifier.uploadFiles error: $e');
+    }
   }
 
   // ---------------------------------------------------------------------------

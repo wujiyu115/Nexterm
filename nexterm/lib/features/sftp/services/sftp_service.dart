@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:dartssh2/dartssh2.dart';
 
 import 'remote_file_service.dart';
+import 'upload_resume.dart';
 export 'remote_file_service.dart';
 
 /// Service wrapping dartssh2's [SftpClient] to provide high-level SFTP
@@ -160,29 +161,59 @@ class SftpService implements RemoteFileService {
 
     final localFile = File(localPath);
     final totalBytes = await localFile.length();
+    final partPath = await uploadPartPath(localFile, remotePath);
 
-    final remoteFile = await _client!.open(
-      remotePath,
-      mode: SftpFileOpenMode.write |
-          SftpFileOpenMode.create |
-          SftpFileOpenMode.truncate,
-    );
+    var offset = 0;
     try {
-      final stream = localFile.openRead().map((chunk) {
-        // openRead yields List<int>; the write API expects Uint8List chunks.
-        return chunk is Uint8List ? chunk : Uint8List.fromList(chunk);
-      });
-
-      final writer = remoteFile.write(
-        stream,
-        onProgress: (bytesWritten) {
-          onProgress?.call(bytesWritten, totalBytes);
-        },
-      );
-      await writer.done;
-    } finally {
-      await remoteFile.close();
+      final attrs = await _client!
+          .stat(partPath, followLink: false)
+          .timeout(const Duration(seconds: 15));
+      if (attrs.mode != null && !attrs.isFile) {
+        throw FileSystemException('Invalid upload part', partPath);
+      }
+      offset = attrs.size ?? 0;
+    } on SftpStatusError catch (e) {
+      if (e.code != SftpStatusCode.noSuchFile) rethrow;
     }
+    if (offset > totalBytes) {
+      await _client!.remove(partPath);
+      offset = 0;
+    }
+    onProgress?.call(offset, totalBytes);
+
+    if (offset < totalBytes || totalBytes == 0) {
+      final remoteFile = await _client!.open(
+        partPath,
+        mode: SftpFileOpenMode.write | SftpFileOpenMode.create,
+      );
+      try {
+        // Await each pipelined batch so write failures reach the retry queue.
+        final input = await localFile.open();
+        try {
+          await input.setPosition(offset);
+          while (offset < totalBytes) {
+            final chunk = await input.read(512 * 1024);
+            if (chunk.isEmpty || offset + chunk.length > totalBytes) {
+              throw FileSystemException('File changed during upload', localPath);
+            }
+            await remoteFile.writeBytes(chunk, offset: offset)
+                .timeout(const Duration(seconds: 60));
+            offset += chunk.length;
+            onProgress?.call(offset, totalBytes);
+          }
+        } finally {
+          await input.close();
+        }
+        if ((await remoteFile.stat()).size != totalBytes) {
+          throw FileSystemException('Incomplete upload', partPath);
+        }
+      } finally {
+        await remoteFile.close().timeout(const Duration(seconds: 15));
+      }
+    }
+
+    // A failed rename must leave both the original and the part intact.
+    await _client!.rename(partPath, remotePath);
   }
 
   // ---------------------------------------------------------------------------

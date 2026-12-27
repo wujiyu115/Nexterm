@@ -140,14 +140,15 @@ class WebDavService implements RemoteFileService {
     _requireConnected();
     final normalizedPath = _normalizePath(remotePath);
 
-    final localFile = File(localPath);
-    final bytes = await localFile.readAsBytes();
-    final totalBytes = bytes.length;
-
+    final totalBytes = await File(localPath).length();
     onProgress?.call(0, totalBytes);
 
-    await _client!.write(normalizedPath, bytes);
-
+    // WebDAV PUT cannot resume; streaming keeps large files out of memory.
+    await _client!.writeFromFile(
+      localPath,
+      normalizedPath,
+      onProgress: (sent, total) => onProgress?.call(sent, total),
+    );
     onProgress?.call(totalBytes, totalBytes);
   }
 
